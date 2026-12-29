@@ -1,0 +1,73 @@
+services:
+  comfyui:
+    container_name: comfyui
+    image: comfyui-local
+    build:
+      args:
+        COMFY_REF: ${COMFY_REF:-master}   # branch or release tag
+        TORCH_CUDA: ${TORCH_CUDA:-cu130}  # cu126 for GTX 10-series and older
+        CIVICOMFY_REF: ${CIVICOMFY_REF:-3888cff0a14727c15c31fe545a68e378a1a5b11c}  # 2.0.1
+        UID: ${HOST_UID:-1000}            # owner of ./data on the host
+        GID: ${HOST_GID:-1000}
+      # "$$" is Compose escaping for a literal "$"
+      dockerfile_inline: |
+        FROM python:3.13-slim
+        RUN apt-get update \
+         && apt-get install -y --no-install-recommends git build-essential ffmpeg libgl1 libglib2.0-0 \
+         && rm -rf /var/lib/apt/lists/*
+
+        ARG UID GID
+        RUN groupadd -o -g $$GID comfy \
+         && useradd -o -m -u $$UID -g $$GID comfy \
+         && install -d -o comfy -g comfy /app /data /venv /home/comfy/.cache
+        USER comfy
+        ENV PATH=/venv/bin:$$PATH PYTHONUNBUFFERED=1
+        RUN python -m venv /venv
+
+        ARG TORCH_CUDA
+        RUN pip install --no-cache-dir torch torchvision torchaudio \
+              --extra-index-url https://download.pytorch.org/whl/$$TORCH_CUDA
+
+        ARG COMFY_REF
+        ADD --keep-git-dir=true --chown=comfy:comfy https://github.com/Comfy-Org/ComfyUI.git#$$COMFY_REF /app
+        WORKDIR /app
+        RUN pip install --no-cache-dir -r requirements.txt -r manager_requirements.txt
+
+        # Nodes baked into the image live outside /data, which the bind mount would hide
+        ARG CIVICOMFY_REF
+        ADD --keep-git-dir=true --chown=comfy:comfy https://github.com/MoonGoblinDev/Civicomfy.git#$$CIVICOMFY_REF /opt/comfy/custom_nodes/Civicomfy
+        RUN pip install --no-cache-dir -r /opt/comfy/custom_nodes/Civicomfy/requirements.txt \
+         && printf 'image:\n  base_path: /opt/comfy\n  custom_nodes: custom_nodes\n' > /app/extra_model_paths.yaml
+    init: true
+    restart: unless-stopped
+    ports:
+      # ComfyUI has no login: keep it on localhost, or put it behind a proxy with auth
+      - "8188:8188"
+    environment:
+      CLI_ARGS: ${CLI_ARGS:-}             # e.g. --lowvram
+      CIVITAI_API_KEY: ${CIVITAI_API_KEY:-}
+    volumes:
+      - ./data:/data                      # models, custom_nodes, input, output, user
+      - ./cache:/home/comfy/.cache          # pip and Hugging Face downloads
+    command:
+      - bash
+      - -c
+      - |
+        mkdir -p /data/{custom_nodes,input,output,user} \
+          /data/models/{checkpoints,diffusion_models,text_encoders,vae,loras,controlnet,clip_vision,upscale_models,embeddings} || exit 1
+        # Custom node dependencies live in the image layer, so reinstall them on start
+        for req in /data/custom_nodes/*/requirements.txt; do
+          [ -f "$$req" ] || continue
+          pip install -q -r "$$req" || echo "WARN: failed to install $$req"
+        done
+        exec python main.py --listen 0.0.0.0 --port 8188 --base-directory /data --enable-manager $$CLI_ARGS
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all                  # or: device_ids: ["0"]
+              capabilities: [gpu]
+
+volumes:
+  cache:
